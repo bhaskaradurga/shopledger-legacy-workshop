@@ -2,6 +2,9 @@ var allProducts = [];
 var cartQuantities = {}; // productId -> qty
 var activeCategory = 'all';
 var customersList = [];
+var previewRevision = 0;
+var checkoutInFlight = false;
+var settlementInFlight = false;
 
 function get(url, cb) {
   var x = new XMLHttpRequest();
@@ -13,6 +16,9 @@ function get(url, cb) {
       cb(null, x.status);
     }
   };
+  x.onerror = function () { cb(null, 0); };
+  x.ontimeout = function () { cb(null, 0); };
+  x.timeout = 15000;
   x.send();
 }
 
@@ -29,6 +35,9 @@ function post(url, data, cb) {
     }
     cb(x.status, parsed);
   };
+  x.onerror = function () { cb(0, { error: 'Network request failed' }); };
+  x.ontimeout = function () { cb(0, { error: 'Request timed out' }); };
+  x.timeout = 15000;
   x.send(JSON.stringify(data));
 }
 
@@ -161,6 +170,7 @@ function getSelectedCartItems() {
 }
 
 function updateCartPreview() {
+  var revision = ++previewRevision;
   var items = getSelectedCartItems();
   var countEl = document.getElementById('cart-count');
   var listEl = document.getElementById('cart-items-list');
@@ -196,6 +206,7 @@ function updateCartPreview() {
   listEl.innerHTML = miniHtml;
 
   post('/api/pricing/preview', { items: items, coupon: couponCode }, function (status, res) {
+    if (revision !== previewRevision) return;
     if (!res || !res.totals) return;
     var t = res.totals;
     document.getElementById('preview-subtotal').textContent = fmtMoney(t.subtotal);
@@ -274,6 +285,9 @@ function loadOrders() {
       var cancelBtn = st !== 'cancelled'
         ? ' <button type="button" class="btn btn-danger-outline" onclick="cancelOrder(' + o.id + ')">Cancel</button>'
         : '';
+      var completeBtn = st === 'pending'
+        ? ' <button type="button" class="btn btn-ghost btn-sm" onclick="completeOrder(' + o.id + ')">Complete</button>'
+        : '';
 
       html += '<tr>' +
         '<td><strong>#' + o.id + '</strong></td>' +
@@ -289,7 +303,7 @@ function loadOrders() {
         '<td><span class="status-pill ' + st + '">' + st + '</span></td>' +
         '<td class="r" style="white-space:nowrap">' +
         '<a class="btn-link" href="/orders/' + o.id + '/invoice" target="_blank">Invoice &nearr;</a>' +
-        cancelBtn +
+        completeBtn + cancelBtn +
         '</td>' +
         '</tr>';
     }
@@ -315,6 +329,21 @@ window.cancelOrder = function (orderId) {
     } else {
       msgEl.className = 'err';
       msgEl.textContent = (res && res.error) ? res.error : 'Failed to cancel order';
+    }
+  });
+};
+
+window.completeOrder = function (orderId) {
+  var msgEl = document.getElementById('orders-action-msg');
+  post('/api/orders/' + orderId + '/complete', {}, function (status, res) {
+    if (status === 200) {
+      msgEl.className = 'ok';
+      msgEl.textContent = 'Order #' + orderId + ' has been completed.';
+      loadOrders();
+      loadDashboardSummary();
+    } else {
+      msgEl.className = 'err';
+      msgEl.textContent = (res && res.error) ? res.error : 'Failed to complete order';
     }
   });
 };
@@ -487,6 +516,7 @@ document.getElementById('customer-select').onchange = function () {
 };
 
 document.getElementById('clear-cart').onclick = function () {
+  previewRevision++;
   cartQuantities = {};
   document.getElementById('coupon').value = '';
   document.getElementById('customer').value = '';
@@ -499,6 +529,7 @@ document.getElementById('clear-cart').onclick = function () {
 };
 
 document.getElementById('place').onclick = function () {
+  if (checkoutInFlight) return;
   var items = getSelectedCartItems();
   var msg = document.getElementById('msg');
   if (!items.length) {
@@ -514,10 +545,16 @@ document.getElementById('place').onclick = function () {
     customer: document.getElementById('customer').value,
     paymentMode: document.getElementById('payment-mode').value,
     status: document.getElementById('order-status').value,
-    coupon: document.getElementById('coupon').value
+    coupon: document.getElementById('coupon').value,
+    requestId: String(Date.now()) + '-' + Math.random()
   };
 
+  checkoutInFlight = true;
+  this.disabled = true;
+
   post('/api/orders', payload, function (status, res) {
+    checkoutInFlight = false;
+    document.getElementById('place').disabled = false;
     if (status === 201) {
       cartQuantities = {};
       msg.className = 'ok';
@@ -547,17 +584,22 @@ document.getElementById('btn-reset-orders').onclick = function () {
 };
 
 document.getElementById('btn-record-settlement').onclick = function () {
+  if (settlementInFlight) return;
   var custId = document.getElementById('settle-customer').value;
   var amount = document.getElementById('settle-amount').value; // string from input
   var mode = document.getElementById('settle-mode').value;
   var note = document.getElementById('settle-note').value;
   var khataMsg = document.getElementById('khata-msg');
+  settlementInFlight = true;
+  this.disabled = true;
 
   post('/api/customers/' + custId + '/settle', {
     amount: amount,
     mode: mode,
     note: note
   }, function (status, res) {
+    settlementInFlight = false;
+    document.getElementById('btn-record-settlement').disabled = false;
     if (status === 201) {
       khataMsg.className = 'ok';
       khataMsg.textContent = 'Recorded settlement for ' + res.customer.name + '. Updated balance: ' + fmtMoney(res.customer.balance);

@@ -4,6 +4,7 @@ var store = require('../lib/store');
 var reports = require('../lib/reports');
 var pricing = require('../lib/pricing');
 var coupons = require('../lib/coupons');
+var tax = require('../lib/tax');
 
 var router = express.Router();
 
@@ -36,13 +37,15 @@ router.post('/pricing/preview', function (req, res) {
         break;
       }
     }
-    if (p && rawItems[i].qty > 0) {
+    var qty = Number(rawItems[i].qty);
+    if (p && Number.isInteger(qty) && qty > 0) {
       resolved.push({
         id: p.id,
         name: p.name,
         hsn: p.hsn,
         price: p.price,
-        qty: Number(rawItems[i].qty)
+        gstRate: tax.getRateForItem(p),
+        qty: qty
       });
     }
   }
