@@ -5,6 +5,7 @@ var pricing = require('../lib/pricing');
 var coupons = require('../lib/coupons');
 var orders = require('../lib/orders');
 var ledger = require('../lib/ledger');
+var tax = require('../lib/tax');
 
 var router = express.Router();
 
@@ -30,6 +31,10 @@ router.post('/orders', function (req, res) {
   var db = store.read();
   var body = req.body || {};
   var items = [];
+  var byProductId = {};
+  var requestId = body.requestId ? String(body.requestId) : '';
+  var existing = orders.getByRequestId(db, requestId);
+  if (existing) return res.status(200).json(existing);
 
   if (!body.items || !body.items.length) {
     return res.status(400).json({ error: 'Pick at least one item to place an order' });
@@ -40,18 +45,26 @@ router.post('/orders', function (req, res) {
     if (!p) {
       return res.status(400).json({ error: 'Unknown product ID ' + body.items[i].id });
     }
-    var q = parseInt(body.items[i].qty, 10);
-    if (!q || q < 1) q = 1;
+    var q = Number(body.items[i].qty);
+    if (!Number.isInteger(q) || q < 1) {
+      return res.status(400).json({ error: 'Quantity must be a positive whole number' });
+    }
 
     // Note: hsn is stored on line items; tax slab is resolved via lib/tax.js
-    items.push({
-      id: p.id,
-      sku: p.sku,
-      name: p.name,
-      hsn: p.hsn,
-      price: p.price,
-      qty: q
-    });
+    if (byProductId[p.id]) {
+      byProductId[p.id].qty += q;
+    } else {
+      byProductId[p.id] = {
+        id: p.id,
+        sku: p.sku,
+        name: p.name,
+        hsn: p.hsn,
+        gstRate: tax.getRateForItem(p),
+        price: p.price,
+        qty: q
+      };
+      items.push(byProductId[p.id]);
+    }
   }
 
   var stock = inventory.check(db.products, items);
@@ -70,6 +83,13 @@ router.post('/orders', function (req, res) {
 
   var totals = pricing.computeTotals(items, rawCoupon);
   var paymentMode = (body.paymentMode || 'cash').toLowerCase();
+  if (['cash', 'upi', 'khata'].indexOf(paymentMode) === -1) {
+    return res.status(400).json({ error: 'Invalid payment mode' });
+  }
+  var status = body.status || 'completed';
+  if (['completed', 'pending'].indexOf(status) === -1) {
+    return res.status(400).json({ error: 'Invalid initial order status' });
+  }
   var customerName = (body.customer || '').trim() || 'Walk-in';
   var customerId = body.customerId ? Number(body.customerId) : null;
 
@@ -96,13 +116,14 @@ router.post('/orders', function (req, res) {
     customer: customerName,
     customerId: customerId,
     paymentMode: paymentMode,
-    status: body.status || 'completed',
+    status: status,
     items: items,
     coupon: rawCoupon,
     subtotal: totals.subtotal,
     discount: totals.discount,
     tax: totals.tax,
-    total: totals.total
+    total: totals.total,
+    requestId: requestId
   });
 
   store.appendAudit(db, 'ORDER_CREATED', 'Order #' + order.id + ' (' + customerName + ') ₹' + order.total.toFixed(2));
@@ -124,6 +145,17 @@ router.post('/orders/:id/cancel', function (req, res) {
   store.write(db);
 
   res.json(result.order);
+});
+
+router.post('/orders/:id/complete', function (req, res) {
+  var db = store.read();
+  var order = orders.get(db, req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (order.status !== 'pending') return res.status(400).json({ error: 'Only pending orders can be completed' });
+  order.status = 'completed';
+  store.appendAudit(db, 'ORDER_COMPLETED', 'Order #' + order.id + ' completed');
+  store.write(db);
+  res.json(order);
 });
 
 module.exports = router;
